@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>视频去水印网页版</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 980px; margin: 24px auto; padding: 0 16px; }
+    .card { border: 1px solid #ddd; padding: 16px; border-radius: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 10px; }
+    label { font-size: 14px; color: #333; display: block; margin-bottom: 4px; }
+    input, select { width: 100%; padding: 8px; }
+    .error { background: #ffe8e8; color: #9a0000; padding: 10px; border-radius: 8px; margin-bottom: 12px; }
+    .ok { background: #ecffec; color: #0e6b0e; padding: 10px; border-radius: 8px; margin-top: 12px; }
+    button { margin-top: 12px; padding: 10px 16px; cursor: pointer; }
+    .picker { margin-top: 16px; border-top: 1px dashed #ccc; padding-top: 16px; }
+    .hint { color: #666; font-size: 13px; margin: 6px 0 10px; }
+    .stage { position: relative; display: inline-block; max-width: 100%; }
+    video { max-width: 100%; border-radius: 8px; display: block; }
+    canvas { position: absolute; left: 0; top: 0; cursor: crosshair; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <h1>视频去水印网页版</h1>
+  <p>上传视频后可用鼠标框选水印区域（自动填充 x/y/w/h），再点击处理。</p>
+
+  <div class="card">
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <form method="post" enctype="multipart/form-data" id="main-form">
+      <label>视频文件</label>
+      <input type="file" name="video" id="video-input" accept="video/*" required />
+
+      <div class="grid">
+        <div>
+          <label>模式</label>
+          <select name="mode">
+            <option value="delogo">delogo</option>
+            <option value="blur">blur</option>
+            <option value="crop">crop</option>
+          </select>
+        </div>
+        <div>
+          <label>音频</label>
+          <select name="audio">
+            <option value="copy">copy</option>
+            <option value="aac">aac</option>
+          </select>
+        </div>
+        <div><label>x</label><input id="x" name="x" type="number" value="0" required /></div>
+        <div><label>y</label><input id="y" name="y" type="number" value="0" required /></div>
+        <div><label>w</label><input id="w" name="w" type="number" value="120" required /></div>
+        <div><label>h</label><input id="h" name="h" type="number" value="80" required /></div>
+        <div><label>blur_sigma</label><input name="blur_sigma" type="number" value="20" /></div>
+        <div><label>crf</label><input name="crf" type="number" value="20" /></div>
+        <div><label>preview_seconds (0=完整)</label><input name="preview_seconds" type="number" value="0" /></div>
+      </div>
+
+      <button type="submit">开始去水印</button>
+
+      <div class="picker">
+        <h3>水印区域框选</h3>
+        <div class="hint">步骤：上传视频 → 暂停在清晰帧 → 鼠标拖拽框选水印区域。</div>
+        <div class="row">
+          <button type="button" id="sync-btn">按输入框重绘矩形</button>
+          <span class="hint">提示：框选坐标会自动同步到 x/y/w/h。</span>
+        </div>
+        <div class="stage" id="stage" hidden>
+          <video id="preview" controls muted></video>
+          <canvas id="overlay"></canvas>
+        </div>
+      </div>
+    </form>
+
+    {% if result_url %}
+    <div class="ok">
+      处理完成：<a href="{{ result_url }}">点击下载结果视频</a>
+    </div>
+    {% endif %}
+  </div>
+
+  <script>
+    const videoInput = document.getElementById('video-input');
+    const video = document.getElementById('preview');
+    const canvas = document.getElementById('overlay');
+    const stage = document.getElementById('stage');
+    const syncBtn = document.getElementById('sync-btn');
+    const xInput = document.getElementById('x');
+    const yInput = document.getElementById('y');
+    const wInput = document.getElementById('w');
+    const hInput = document.getElementById('h');
+
+    const ctx = canvas.getContext('2d');
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let rect = { x: 0, y: 0, w: 120, h: 80 };
+
+    function fitOverlay() {
+      const vw = video.clientWidth;
+      const vh = video.clientHeight;
+      if (!vw || !vh) return;
+      canvas.width = vw;
+      canvas.height = vh;
+      canvas.style.width = vw + 'px';
+      canvas.style.height = vh + 'px';
+      drawRect();
+    }
+
+    function drawRect() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'rgba(255, 0, 0, 0.18)';
+      ctx.strokeStyle = 'red';
+      ctx.lineWidth = 2;
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+    }
+
+    function syncInputsFromRect() {
+      const sx = video.videoWidth / canvas.width;
+      const sy = video.videoHeight / canvas.height;
+      xInput.value = Math.round(rect.x * sx);
+      yInput.value = Math.round(rect.y * sy);
+      wInput.value = Math.round(rect.w * sx);
+      hInput.value = Math.round(rect.h * sy);
+    }
+
+    function syncRectFromInputs() {
+      if (!video.videoWidth || !canvas.width) return;
+      const sx = canvas.width / video.videoWidth;
+      const sy = canvas.height / video.videoHeight;
+      rect.x = Number(xInput.value || 0) * sx;
+      rect.y = Number(yInput.value || 0) * sy;
+      rect.w = Number(wInput.value || 1) * sx;
+      rect.h = Number(hInput.value || 1) * sy;
+      drawRect();
+    }
+
+    videoInput.addEventListener('change', () => {
+      const file = videoInput.files && videoInput.files[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      video.src = url;
+      stage.hidden = false;
+      video.onloadedmetadata = () => {
+        fitOverlay();
+        syncRectFromInputs();
+      };
+    });
+
+    window.addEventListener('resize', fitOverlay);
+    video.addEventListener('loadeddata', fitOverlay);
+
+    canvas.addEventListener('mousedown', (e) => {
+      const r = canvas.getBoundingClientRect();
+      dragging = true;
+      startX = e.clientX - r.left;
+      startY = e.clientY - r.top;
+      rect = { x: startX, y: startY, w: 1, h: 1 };
+      drawRect();
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const r = canvas.getBoundingClientRect();
+      const curX = e.clientX - r.left;
+      const curY = e.clientY - r.top;
+      rect.x = Math.min(startX, curX);
+      rect.y = Math.min(startY, curY);
+      rect.w = Math.max(1, Math.abs(curX - startX));
+      rect.h = Math.max(1, Math.abs(curY - startY));
+      drawRect();
+    });
+
+    canvas.addEventListener('mouseup', () => {
+      dragging = false;
+      syncInputsFromRect();
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      if (!dragging) return;
+      dragging = false;
+      syncInputsFromRect();
+    });
+
+    syncBtn.addEventListener('click', syncRectFromInputs);
+  </script>
+</body>
+</html>
